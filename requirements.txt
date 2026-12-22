@@ -1,0 +1,9 @@
+# PyTorch with CUDA: install it first from PyTorch's index (see README), e.g.
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+torch>=2.6
+numpy
+regex
+fastapi
+uvicorn
+pytest
+httpx
