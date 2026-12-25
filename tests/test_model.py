@@ -7,7 +7,7 @@ import math
 import pytest
 import torch
 
-from tinygpt.model import GPT, GPTConfig
+from tinygpt.model import GPT, GPTConfig, KVCache
 
 
 def tiny(**overrides) -> GPT:
@@ -112,6 +112,57 @@ def test_greedy_generation_is_deterministic_and_stops_at_stop_token():
     first = a[0, 2].item()
     stopped = model.generate(start, 10, temperature=0, stop_token=first)
     assert stopped.shape == (1, 3)
+
+
+# ---- KV cache ------------------------------------------------------------------
+
+@pytest.mark.parametrize("attention", ["manual", "sdpa"])
+@pytest.mark.parametrize("max_len", [None, 16])  # concatenating, preallocated
+def test_cached_forward_matches_full_forward(attention, max_len):
+    """Feeding a sequence in pieces through the cache gives the same logits as all at once."""
+    model = tiny(attention=attention)
+    idx = torch.randint(0, 50, (2, 12))
+    full, _ = model(idx)
+
+    cache = KVCache(model.config.n_layer, max_len=max_len)
+    first, _ = model(idx[:, :5], cache=cache)        # prefill 5 tokens
+    middle, _ = model(idx[:, 5:8], cache=cache)      # 3 at once, with a past
+    singles = [model(idx[:, t:t + 1], cache=cache)[0] for t in range(8, 12)]  # one at a time
+    pieces = torch.cat([first, middle, *singles], dim=1)
+
+    assert cache.length == 12
+    assert torch.allclose(full, pieces, atol=1e-5)
+
+
+def test_cache_size_is_layers_x_keys_and_values():
+    model = tiny()
+    cache = KVCache(model.config.n_layer)
+    model(torch.randint(0, 50, (3, 10)), cache=cache)
+    # 2 layers x (k and v) x batch 3 x 10 tokens x 32 channels x 4 bytes
+    assert cache.nbytes() == 2 * 2 * 3 * 10 * 32 * 4
+
+    preallocated = KVCache(model.config.n_layer, max_len=16)
+    model(torch.randint(0, 50, (3, 10)), cache=preallocated)
+    assert preallocated.length == 10
+    assert preallocated.nbytes() == 2 * 2 * 3 * 16 * 32 * 4  # room for the whole window
+
+
+def test_cache_cannot_grow_past_block_size():
+    model = tiny()
+    cache = KVCache(model.config.n_layer)
+    model(torch.zeros(1, 16, dtype=torch.long), cache=cache)
+    with pytest.raises(ValueError, match="block_size"):
+        model(torch.zeros(1, 1, dtype=torch.long), cache=cache)
+
+
+@pytest.mark.parametrize("attention", ["manual", "sdpa"])
+def test_generation_with_and_without_cache_is_identical(attention):
+    """Greedy decoding, past the 16-token window so the full-window fallback runs too."""
+    model = tiny(attention=attention)
+    start = torch.randint(0, 50, (2, 5))
+    with_cache = model.generate(start, 30, temperature=0, use_cache=True)
+    without = model.generate(start, 30, temperature=0, use_cache=False)
+    assert torch.equal(with_cache, without)
 
 
 def test_model_can_memorize_one_batch():

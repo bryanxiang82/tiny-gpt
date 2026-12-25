@@ -38,7 +38,16 @@ python generate.py out/tinystories --prompt "Once upon a time" --num-samples 3
 
 # 3. Serve a model over HTTP
 python serve.py out/tinystories          # http://127.0.0.1:8090/docs
+
+# 4. Inference: KV cache and batching, on our models or OpenAI's GPT-2
+python bench.py out/tinystories --bf16
+python gpt2_demo.py --compare            # GPT-2 weights in our GPT class vs Hugging Face
+python bench.py gpt2 --new-tokens 500 --batch-sizes 1 16 --bf16
 ```
+
+GPT-2 needs `model.safetensors` and `config.json` from
+[openai-community/gpt2](https://huggingface.co/openai-community/gpt2) in `data/gpt2/`,
+plus `pip install safetensors tiktoken transformers` (transformers only for `--compare` and the tests).
 
 `train.py` accepts overrides for every preset value, e.g. `--max-iters 500 --n-layer 4`,
 and `--attention manual` to train with the hand-written attention instead of PyTorch's fused kernel.
@@ -68,6 +77,8 @@ Suggested order:
      `sdpa` is PyTorch's fused version of the same math.
    - `MLP`: expand to 4x width, GELU, project back.
    - `generate`: temperature and top-k sampling, one token at a time.
+   - `KVCache`: the keys and values of earlier tokens, kept between generation steps
+     ("prefill" the prompt once, then "decode" one token per step).
 3. **`tinygpt/batches.py`**: a training example is a window of tokens and the same window
    shifted by one; every position is a next-token prediction.
 4. **`train.py`**: AdamW, warmup + cosine learning-rate schedule, gradient accumulation,
@@ -127,11 +138,42 @@ dark anymore.
 It follows the prompt and ends stories sensibly, but still slips on details: in
 "Tom and his dad went to the beach", Tom later shows a rock "to his mom and dad".
 
+## Inference: KV cache, batching, GPT-2
+
+**GPT-2 on our code.** `tinygpt/gpt2.py` loads OpenAI's GPT-2 small (123.7M parameters) into
+our `GPT` class. The only conversions: GPT-2 stores its linear layers transposed (`Conv1D`),
+keeps its causal mask as a weight, and doesn't store the tied `lm_head`. Compared with Hugging
+Face's `GPT2LMHeadModel`, the largest logit difference is 4.6e-5 (on logits from −127 to −28)
+and 40 greedy tokens are identical. `tests/test_gpt2.py` checks the same on a small random GPT-2.
+
+**Benchmark** (`bench.py`, bf16, best of 3 runs, tokens generated per second across the batch):
+
+| Model | Batch | Without cache | With cache | Speed-up |
+|---|---|---|---|---|
+| tinystories (27M), 200 tokens | 1 | 122 | 121 | 1.0x |
+| | 64 | 2,901 | 6,305 | 2.2x |
+| GPT-2 (124M), 500 tokens | 1 | 85 | 79 | 0.9x |
+| | 16 | 356 | 1,081 | 3.0x |
+
+What the numbers show:
+
+- **A decode step costs about the same for 1 or 64 sequences** (8–15 ms on this laptop), so
+  throughput grows almost linearly with the batch. One sequence at a time leaves the GPU idle:
+  that is why inference servers batch requests from many users, and keep adding new ones as
+  others finish (continuous batching).
+- **At batch 1 the cache doesn't help here.** The time goes to Python and to launching many
+  small GPU kernels, not to arithmetic, so saving arithmetic changes nothing. Production engines
+  remove that overhead with CUDA Graphs, `torch.compile` or C++ runtimes (llama.cpp).
+- **Without the cache, throughput stops growing** with the batch: every step re-processes the
+  whole, ever-longer context. With it, each step processes one token per sequence.
+- **Score only the last position.** `lm_head` turns every position into 50,257 scores; generation
+  needs only the last. Scoring all of them ran GPT-2 out of memory at batch 8 (`last_only`).
+- **Preallocating the cache** (instead of concatenating each step) made no measurable
+  difference at these sizes; the copies weren't the bottleneck. It matters when memory is
+  the limit: vLLM pages the cache in blocks so many requests can share GPU memory.
+
 ## Ideas for further study
 
-- Add a KV cache to `generate` so each step only computes the new token.
-- Load OpenAI's GPT-2 weights into `GPT` (the module names match; GPT-2 stores its
-  linear layers transposed) and compare outputs with Hugging Face's implementation.
 - Replace LayerNorm with RMSNorm, learned positions with rotary embeddings (RoPE),
   GELU with SwiGLU: the changes that lead to Llama-style models.
 - Plot attention weights of a trained model to see what individual heads look at.
