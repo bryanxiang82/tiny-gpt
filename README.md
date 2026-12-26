@@ -39,7 +39,11 @@ python generate.py out/tinystories --prompt "Once upon a time" --num-samples 3
 # 3. Serve a model over HTTP
 python serve.py out/tinystories          # http://127.0.0.1:8090/docs
 
-# 4. Inference: KV cache and batching, on our models or OpenAI's GPT-2
+# 4. Fine-tune with LoRA (or fully) on Shakespeare, and compare
+python finetune_lora.py --mode lora --targets c_attn c_fc
+python finetune_lora.py --mode full
+
+# 5. Inference: KV cache and batching, on our models or OpenAI's GPT-2
 python bench.py out/tinystories --bf16
 python gpt2_demo.py --compare            # GPT-2 weights in our GPT class vs Hugging Face
 python bench.py gpt2 --new-tokens 500 --batch-sizes 1 16 --bf16
@@ -171,6 +175,30 @@ What the numbers show:
 - **Preallocating the cache** (instead of concatenating each step) made no measurable
   difference at these sizes; the copies weren't the bottleneck. It matters when memory is
   the limit: vLLM pages the cache in blocks so many requests can share GPU memory.
+
+## Fine-tuning: LoRA vs full
+
+`tinygpt/lora.py` implements LoRA: the pretrained weight W stays frozen and the update is learned
+as the product of two thin matrices, `y = W x + (alpha/r) * B (A x)`. B starts at zero, so training
+starts from exactly the pretrained model, and B A can be merged into W afterwards
+(`tests/test_lora.py` checks both). `finetune_lora.py` fine-tunes the TinyStories model on
+Shakespeare (600 steps, ~1 minute each) and measures the new task and forgetting of the old one:
+
+| Method | Trained parameters | Learning rate | Shakespeare loss | TinyStories loss (forgetting) |
+|---|---|---|---|---|
+| before | — | — | 5.95 | 1.30 |
+| LoRA r=8, attention only | 0.48% | 2e-3 | 3.85 | 3.40 |
+| LoRA r=8, attention + MLP | 1.87% | 2e-3 | 3.45 | 3.81 |
+| LoRA r=8, attention + MLP | 1.87% | 5e-4 | 3.65 | 3.17 |
+| LoRA r=8, attention + MLP | 1.87% | 2e-4 | 3.86 | 2.62 |
+| full fine-tuning | 100% | 1e-4 | 3.38 | 2.45 |
+
+- **Forgetting follows how far training moves the model**, not the method: lower learning rates
+  forget less and learn less. Here, with a 27M model and a big change of style, full fine-tuning
+  gives the better trade-off.
+- **LoRA's advantages are cost and deployment**: 0.5M parameters with gradients and optimizer
+  state instead of 27M (for a 1.7B model, the difference between fitting on an 8 GB GPU or not),
+  a 2 MB adapter instead of a 110 MB model, and many adapters can share one base model in a server.
 
 ## Ideas for further study
 
