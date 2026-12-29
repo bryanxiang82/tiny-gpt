@@ -85,6 +85,14 @@ def parse_args() -> tuple[str, dict, argparse.Namespace]:
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--resume", action="store_true",
                         help="continue from the checkpoint in the output folder")
+    # Architecture: GPT-2 by default; --llama sets all four Llama-style options.
+    parser.add_argument("--norm", choices=["layernorm", "rmsnorm"], default="layernorm")
+    parser.add_argument("--pos", choices=["learned", "rope"], default="learned")
+    parser.add_argument("--mlp", choices=["gelu", "swiglu"], default="gelu")
+    parser.add_argument("--n-kv-head", type=int, help="fewer than n_head = grouped-query attention")
+    parser.add_argument("--no-bias", action="store_true")
+    parser.add_argument("--llama", action="store_true",
+                        help="rmsnorm + rope + swiglu + no bias, and n_kv_head = n_head / 4 unless given")
     for key, value in PRESETS["shakespeare-char"].items():
         if key != "dataset":
             parser.add_argument(f"--{key.replace('_', '-')}", type=type(value))
@@ -104,9 +112,13 @@ def main() -> None:
         raise SystemExit(f"No data in {data_dir}; run: python prepare.py {cfg['dataset']}")
 
     tokenizer = load_tokenizer(data_dir / "tokenizer.json")
+    if args.llama:
+        args.norm, args.pos, args.mlp, args.no_bias = "rmsnorm", "rope", "swiglu", True
+        args.n_kv_head = args.n_kv_head or max(1, cfg["n_head"] // 4)
     config = GPTConfig(
         vocab_size=tokenizer.vocab_size, block_size=cfg["block_size"], n_layer=cfg["n_layer"],
         n_head=cfg["n_head"], n_embd=cfg["n_embd"], dropout=cfg["dropout"], attention=args.attention,
+        norm=args.norm, pos=args.pos, mlp=args.mlp, n_kv_head=args.n_kv_head, bias=not args.no_bias,
     )
     model = GPT(config).to(device)
     optimizer = model.configure_optimizer(cfg["lr"], cfg["weight_decay"])
@@ -144,6 +156,8 @@ def main() -> None:
 
     print(f"{model.num_params() / 1e6:.2f}M parameters | vocabulary {tokenizer.vocab_size} | "
           f"{len(train):,} training tokens | {tokens_per_iter:,} tokens per step | {device}")
+    print(f"architecture: norm={config.norm} pos={config.pos} mlp={config.mlp} "
+          f"kv_heads={config.kv_heads}/{config.n_head} bias={config.bias}")
     print(f"Random guessing would give loss ln({tokenizer.vocab_size}) = {math.log(tokenizer.vocab_size):.2f}")
 
     started = time.time()

@@ -16,6 +16,13 @@ The data flow for one forward pass:
 
 The logits at position t are the model's prediction for token t + 1.
 Module names follow OpenAI's GPT-2 (wte, wpe, h, c_attn, c_proj, ...).
+
+GPTConfig's defaults are GPT-2. Four options turn it into a Llama-style model,
+the design most current open models share:
+    norm="rmsnorm"   RMSNorm instead of LayerNorm
+    pos="rope"       rotary position embeddings instead of a learned position table
+    mlp="swiglu"     a gated MLP instead of GELU
+    n_kv_head < n_head   grouped-query attention: query heads share key/value heads
 """
 
 from __future__ import annotations
@@ -40,9 +47,79 @@ class GPTConfig:
     # "manual" spells out the attention math below; "sdpa" calls PyTorch's
     # fused kernel (same result, faster, less memory). tests/ checks they agree.
     attention: str = "sdpa"
+    # The defaults are GPT-2. Llama-style models (Llama, Qwen, Mistral, DeepSeek)
+    # use norm="rmsnorm", pos="rope", mlp="swiglu", fewer KV heads, bias=False.
+    norm: str = "layernorm"        # or "rmsnorm"
+    pos: str = "learned"           # or "rope"
+    mlp: str = "gelu"              # or "swiglu"
+    n_kv_head: int | None = None   # key/value heads; fewer than n_head = grouped-query attention
+    rope_theta: float = 10000.0
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    @property
+    def kv_heads(self) -> int:
+        return self.n_kv_head or self.n_head
+
+
+# ---- Llama-style components -------------------------------------------------------
+
+class RMSNorm(nn.Module):
+    """LayerNorm without centering: x / sqrt(mean(x^2) + eps) * weight.
+
+    LayerNorm subtracts the mean and divides by the standard deviation, then
+    adds a bias. RMSNorm only rescales: one statistic instead of two and no
+    bias, slightly cheaper, and in practice just as stable.
+    """
+
+    def __init__(self, dim: int, eps: float = 1e-6, fused: bool = True):
+        super().__init__()
+        self.eps = eps
+        self.fused = fused
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused:
+            # Same math in one kernel; the version below takes five, and was
+            # a third slower in training (see README).
+            return F.rms_norm(x, (x.size(-1),), self.weight, self.eps)
+        # Computed in float32: squares of bfloat16 values lose precision.
+        rms = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
+        return (x.float() * rms).type_as(x) * self.weight
+
+
+def make_norm(config: GPTConfig) -> nn.Module:
+    if config.norm == "rmsnorm":
+        return RMSNorm(config.n_embd, fused=config.attention != "manual")
+    return nn.LayerNorm(config.n_embd, bias=config.bias)
+
+
+def rope_cos_sin(positions: torch.Tensor, head_dim: int, theta: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotation angles for RoPE: (T, head_dim) cosines and sines.
+
+    Channel pair i of the token at position m is rotated by angle
+    m * theta^(-2i / head_dim): fast-turning pairs encode fine position,
+    slow ones coarse position.
+    """
+    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=positions.device).float() / head_dim))
+    angles = torch.outer(positions.float(), inv_freq)        # (T, head_dim / 2)
+    angles = torch.cat([angles, angles], dim=-1)             # (T, head_dim)
+    return angles.cos(), angles.sin()
+
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Rotary position embedding: rotate q and k by their position's angles.
+
+    Rotating q by angle(m) and k by angle(n) makes q . k depend only on m - n:
+    attention sees *relative* positions. Nothing is added to the token
+    vectors, and no position table limits the length (contrast GPT-2's wpe).
+    """
+    half = x.size(-1) // 2
+    rotated = torch.cat([-x[..., half:], x[..., :half]], dim=-1)  # (x1, x2) -> (-x2, x1)
+    # In x's precision (bf16 when training), as Llama implementations do:
+    # converting q and k to float32 and back cost more than the rotation.
+    return x * cos.to(x.dtype) + rotated * sin.to(x.dtype)
 
 
 class KVCache:
@@ -64,6 +141,7 @@ class KVCache:
         self.max_len = max_len
         self.layers: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * n_layer
         self.lengths = [0] * n_layer
+        self.start = 0  # tokens dropped from the front (sliding window)
 
     @property
     def length(self) -> int:
@@ -93,8 +171,25 @@ class KVCache:
     def clear(self) -> None:
         """Forget the tokens; preallocated memory is kept for reuse."""
         self.lengths = [0] * len(self.lengths)
+        self.start = 0
         if self.max_len is None:
             self.layers = [None] * len(self.layers)
+
+    def drop_front(self, n: int) -> None:
+        """Forget the n oldest tokens (a sliding window). Only valid with
+        relative positions (RoPE): the remaining keys keep their rotations."""
+        for i, entry in enumerate(self.layers):
+            if entry is None:
+                continue
+            k, v = entry
+            length = self.lengths[i]
+            if self.max_len is None:
+                self.layers[i] = (k[:, :, n:], v[:, :, n:])
+            else:
+                k[:, :, :length - n] = k[:, :, n:length].clone()
+                v[:, :, :length - n] = v[:, :, n:length].clone()
+            self.lengths[i] = length - n
+        self.start += n
 
     def nbytes(self) -> int:
         return sum(k.nbytes + v.nbytes for k, v in filter(None, self.layers))
@@ -116,12 +211,18 @@ class CausalSelfAttention(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
         assert config.n_embd % config.n_head == 0, "n_embd must be divisible by n_head"
+        assert config.n_head % config.kv_heads == 0, "n_head must be a multiple of n_kv_head"
         self.n_head = config.n_head
+        self.n_kv_head = config.kv_heads
+        self.head_dim = config.n_embd // config.n_head
         self.n_embd = config.n_embd
         self.dropout = config.dropout
         self.attention = config.attention
-        # One matrix computes q, k and v for all heads at once.
-        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=config.bias)
+        # One matrix computes q, k and v for all heads at once. With grouped-query
+        # attention, groups of query heads share one key/value head: fewer k/v
+        # channels here, and a KV cache n_head / n_kv_head times smaller.
+        self.kv_dim = self.n_kv_head * self.head_dim
+        self.c_attn = nn.Linear(config.n_embd, config.n_embd + 2 * self.kv_dim, bias=config.bias)
         # Mixes the heads' outputs back together.
         self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
         self.attn_dropout = nn.Dropout(config.dropout)
@@ -131,20 +232,30 @@ class CausalSelfAttention(nn.Module):
         self.register_buffer("causal_mask", mask.view(1, 1, config.block_size, config.block_size),
                              persistent=False)
 
-    def forward(self, x: torch.Tensor, cache: KVCache | None = None, layer: int = 0) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cache: KVCache | None = None, layer: int = 0,
+                rope: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         B, T, C = x.shape
-        q, k, v = self.c_attn(x).split(self.n_embd, dim=2)  # 3 x (B, T, C)
-        # Split channels into heads: (B, T, C) -> (B, H, T, D)
-        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
-        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
-        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+        q, k, v = self.c_attn(x).split([self.n_embd, self.kv_dim, self.kv_dim], dim=2)
+        # Split channels into heads: (B, T, C) -> (B, H, T, D); k and v have n_kv_head heads.
+        q = q.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        k = k.view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+        v = v.view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+        if rope is not None:
+            # Rotate before caching: a cached key keeps its position's rotation.
+            q, k = apply_rope(q, *rope), apply_rope(k, *rope)
 
         # With a cache, x holds only the new tokens: their keys and values are
         # appended to those of the earlier tokens, which never change.
         past = 0
         if cache is not None:
             past = cache.layer_length(layer)  # not cache.length: layer 0 has already appended
-            k, v = cache.append(layer, k, v)  # (B, H, past + T, D)
+            k, v = cache.append(layer, k, v)  # (B, H_kv, past + T, D)
+        if self.n_kv_head != self.n_head:
+            # Each key/value head serves n_head / n_kv_head query heads. (SDPA's
+            # enable_gqa avoids this copy, but here it lost FlashAttention and was
+            # 30% slower; the copy is cheap next to attention itself.)
+            k = k.repeat_interleave(self.n_head // self.n_kv_head, dim=1)
+            v = v.repeat_interleave(self.n_head // self.n_kv_head, dim=1)
         # Rows: the new tokens (positions past..past+T-1); columns: all tokens so far.
         mask = self.causal_mask[:, :, past:past + T, :past + T]
 
@@ -158,16 +269,16 @@ class CausalSelfAttention(nn.Module):
             weights = self.attn_dropout(weights)
             y = weights @ v  # (B, H, T, S) @ (B, H, S, D) -> (B, H, T, D)
         else:
-            dropout = self.dropout if self.training else 0.0
+            options = dict(dropout_p=self.dropout if self.training else 0.0)
             if past == 0:
-                y = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=dropout)
+                y = F.scaled_dot_product_attention(q, k, v, is_causal=True, **options)
             elif T == 1:
                 # One new token may attend to every cached one: no mask, which
                 # also lets PyTorch pick its fastest kernel.
-                y = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout)
+                y = F.scaled_dot_product_attention(q, k, v, **options)
             else:
                 # is_causal assumes queries and keys start at the same position.
-                y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=dropout)
+                y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, **options)
 
         # Put the heads side by side again: (B, H, T, D) -> (B, T, C)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
@@ -192,6 +303,26 @@ class MLP(nn.Module):
         return self.dropout(self.c_proj(self.gelu(self.c_fc(x))))
 
 
+class SwiGLU(nn.Module):
+    """Gated MLP (Shazeer, 2020): c_proj(silu(gate(x)) * up(x)).
+
+    One branch decides, per channel, how much of the other passes. Three
+    matrices instead of two, so the hidden width is 8/3 of n_embd (rounded)
+    instead of 4x, keeping the parameter count about the same.
+    """
+
+    def __init__(self, config: GPTConfig):
+        super().__init__()
+        hidden = 8 * math.ceil(8 * config.n_embd / 3 / 8)  # a multiple of 8 for efficient matmuls
+        self.c_fc = nn.Linear(config.n_embd, 2 * hidden, bias=config.bias)  # gate and up, fused
+        self.c_proj = nn.Linear(hidden, config.n_embd, bias=config.bias)
+        self.dropout = nn.Dropout(config.dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, up = self.c_fc(x).chunk(2, dim=-1)
+        return self.dropout(self.c_proj(F.silu(gate) * up))
+
+
 class Block(nn.Module):
     """One transformer layer: attention then MLP, each in a residual branch.
 
@@ -203,13 +334,14 @@ class Block(nn.Module):
 
     def __init__(self, config: GPTConfig):
         super().__init__()
-        self.ln_1 = nn.LayerNorm(config.n_embd, bias=config.bias)
+        self.ln_1 = make_norm(config)
         self.attn = CausalSelfAttention(config)
-        self.ln_2 = nn.LayerNorm(config.n_embd, bias=config.bias)
-        self.mlp = MLP(config)
+        self.ln_2 = make_norm(config)
+        self.mlp = SwiGLU(config) if config.mlp == "swiglu" else MLP(config)
 
-    def forward(self, x: torch.Tensor, cache: KVCache | None = None, layer: int = 0) -> torch.Tensor:
-        x = x + self.attn(self.ln_1(x), cache, layer)
+    def forward(self, x: torch.Tensor, cache: KVCache | None = None, layer: int = 0,
+                rope: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+        x = x + self.attn(self.ln_1(x), cache, layer, rope)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -218,13 +350,15 @@ class GPT(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
         self.config = config
-        self.transformer = nn.ModuleDict(dict(
+        modules = dict(
             wte=nn.Embedding(config.vocab_size, config.n_embd),  # token id -> vector
-            wpe=nn.Embedding(config.block_size, config.n_embd),  # position -> vector
             drop=nn.Dropout(config.dropout),
             h=nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
-            ln_f=nn.LayerNorm(config.n_embd, bias=config.bias),
-        ))
+            ln_f=make_norm(config),
+        )
+        if config.pos == "learned":
+            modules["wpe"] = nn.Embedding(config.block_size, config.n_embd)  # position -> vector
+        self.transformer = nn.ModuleDict(modules)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
         # Weight tying: reading a token in and scoring it as output use the same
         # matrix. Saves V x C parameters and works as well or better.
@@ -250,7 +384,7 @@ class GPT(nn.Module):
         """Parameter count; position embeddings excluded by default, like the GPT-2 paper.
         Token embeddings count once, since they are shared with lm_head."""
         n = sum(p.numel() for p in self.parameters())
-        if non_embedding:
+        if non_embedding and "wpe" in self.transformer:
             n -= self.transformer.wpe.weight.numel()
         return n
 
@@ -273,11 +407,19 @@ class GPT(nn.Module):
         past = cache.length if cache is not None else 0
         if past + T > self.config.block_size:
             raise ValueError(f"sequence of {past + T} tokens is longer than block_size {self.config.block_size}")
-        pos = torch.arange(past, past + T, device=idx.device)
-        x = self.transformer.wte(idx) + self.transformer.wpe(pos)  # (B, T, C) + (T, C)
+        x = self.transformer.wte(idx)  # (B, T, C)
+        rope = None
+        if self.config.pos == "rope":
+            # Absolute positions keep counting after a sliding window drops tokens;
+            # only differences matter to RoPE.
+            start = cache.start if cache is not None else 0
+            positions = torch.arange(start + past, start + past + T, device=idx.device)
+            rope = rope_cos_sin(positions, self.config.n_embd // self.config.n_head, self.config.rope_theta)
+        else:
+            x = x + self.transformer.wpe(torch.arange(past, past + T, device=idx.device))  # + (T, C)
         x = self.transformer.drop(x)
         for i, block in enumerate(self.transformer.h):
-            x = block(x, cache, i)
+            x = block(x, cache, i, rope)
         x = self.transformer.ln_f(x)
         if last_only:
             x = x[:, -1:, :]
@@ -315,10 +457,16 @@ class GPT(nn.Module):
                 logits, _ = self(idx[:, -block:], last_only=True)  # the model only sees block_size tokens
             else:
                 if cache.length == block:
-                    # Learned absolute positions can't slide: once the window is
-                    # full, every step must re-run it (as without a cache).
-                    # Models with relative positions (RoPE) can keep going.
-                    cache.clear()
+                    if self.config.pos == "rope":
+                        # Relative positions: drop the oldest token and keep going
+                        # (a sliding window, as in Mistral). Not identical to re-running
+                        # the window: the kept keys were computed while the dropped
+                        # tokens were still visible.
+                        cache.drop_front(1)
+                    else:
+                        # Learned absolute positions can't slide: once the window is
+                        # full, every step must re-run it (as without a cache).
+                        cache.clear()
                 new = idx[:, -block:] if cache.length == 0 else idx[:, -1:]
                 logits, _ = self(new, cache=cache, last_only=True)
             logits = logits[:, -1, :]  # prediction for the next token: (B, V)

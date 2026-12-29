@@ -39,6 +39,10 @@ python generate.py out/tinystories --prompt "Once upon a time" --num-samples 3
 # 3. Serve a model over HTTP
 python serve.py out/tinystories          # http://127.0.0.1:8090/docs
 
+# Llama-style architecture (RMSNorm, RoPE, SwiGLU, GQA), and the step-by-step comparison
+python train.py tinystories --llama
+python compare_arch.py --runs out/ablation
+
 # 4. Fine-tune with LoRA (or fully) on Shakespeare, and compare
 python finetune_lora.py --mode lora --targets c_attn c_fc
 python finetune_lora.py --mode full
@@ -176,6 +180,51 @@ What the numbers show:
   difference at these sizes; the copies weren't the bottleneck. It matters when memory is
   the limit: vLLM pages the cache in blocks so many requests can share GPU memory.
 
+## From GPT-2 to a Llama-style model
+
+Current open models (Llama, Qwen, Mistral, DeepSeek) share four changes to GPT-2's design. Each is
+a `GPTConfig` option (`norm`, `pos`, `mlp`, `n_kv_head`, `bias`), GPT-2 stays the default, and
+`train.py --llama` turns them all on. `tests/test_llama.py` checks, among others, that RoPE scores
+depend only on relative position and that GQA shrinks the KV cache by n_head / n_kv_head.
+
+| Component | GPT-2 | Llama-style | What it changes |
+|---|---|---|---|
+| Normalization | LayerNorm | RMSNorm | only rescales (no centering, no bias): fewer operations, same stability |
+| Positions | learned table (`wpe`) | RoPE | rotates q and k by position so attention sees *relative* positions; no length table |
+| MLP | GELU, 4x width | SwiGLU, 8/3x width | a gate decides per channel how much passes; same parameter count |
+| Attention | 8 KV heads | 2 KV heads (GQA) | query heads share key/value heads: 4x smaller KV cache |
+
+**Cumulative ablation** on TinyStories (8 layers x 512, same seed and data, 3000 steps each,
+`compare_arch.py --runs out/ablation`):
+
+| Step | Parameters | KV cache / token | Training step | Validation loss |
+|---|---|---|---|---|
+| 1. GPT-2 | 27.3M | 16 KB | 81 ms | 1.565 |
+| 2. + RMSNorm | 27.3M | 16 KB | 81 ms | 1.567 |
+| 3. + RoPE | 27.3M | 16 KB | 96 ms | 1.535 |
+| 4. + SwiGLU | 27.4M | 16 KB | 109 ms | **1.508** |
+| 5. + GQA (2 of 8 KV heads), no bias | **24.2M** | **4 KB** | 99 ms | 1.519 |
+
+- **RoPE and SwiGLU improve quality** (-0.03 loss each; run-to-run noise is about 0.01).
+  **RMSNorm doesn't, and isn't meant to**: its gain is cost.
+- **GQA trades a little quality for memory**: a 4x smaller KV cache (more concurrent requests or
+  longer contexts in the same GPU memory) for +0.011 loss, with 12% fewer parameters.
+- The Llama-style model beats GPT-2 (1.519 vs 1.565) with fewer parameters.
+
+**Making it fast** taught as much as the architecture. The first version was 1.6x slower than GPT-2:
+
+| Change | Training step |
+|---|---|
+| hand-written RMSNorm (5 kernels) -> `F.rms_norm` (1 kernel) | 110 -> 81 ms at step 2 |
+| RoPE in float32 -> in bf16, as Llama implementations do | 142 -> 96 ms at step 3 |
+| GQA with SDPA's `enable_gqa` instead of copying k/v | 135 -> **176** ms: it lost FlashAttention; reverted |
+
+**Sliding window**: with RoPE the KV cache can drop its oldest token and keep generating past the
+256-token window (learned positions can't, so GPT-2 re-runs the window). At batch 1 on this GPU it
+was *slower* (103 vs 194 tokens/s over 700 tokens): re-running 256 tokens costs about as much as one
+cached step when the GPU is waiting on kernel launches, and shifting the cache adds copies. It pays
+off with long contexts and big batches, and it keeps memory bounded.
+
 ## Fine-tuning: LoRA vs full
 
 `tinygpt/lora.py` implements LoRA: the pretrained weight W stays frozen and the update is learned
@@ -202,6 +251,6 @@ Shakespeare (600 steps, ~1 minute each) and measures the new task and forgetting
 
 ## Ideas for further study
 
-- Replace LayerNorm with RMSNorm, learned positions with rotary embeddings (RoPE),
-  GELU with SwiGLU: the changes that lead to Llama-style models.
+- Quantize the weights to INT8 / INT4 and measure quality against memory and speed.
+- Speculative decoding: a small draft model proposes tokens, the bigger model checks them.
 - Plot attention weights of a trained model to see what individual heads look at.
